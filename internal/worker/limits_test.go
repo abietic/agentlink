@@ -295,6 +295,56 @@ func TestFallbackOnlyOnWeeklyLimit(t *testing.T) {
 	}
 }
 
+// TestFallbackWaitMovesALongLimit: with fallback_wait_sec, a limit fallback_on does not list is
+// waited out only when it lifts within that time; a later (or unknown) reset goes to the fallback.
+func TestFallbackWaitMovesALongLimit(t *testing.T) {
+	f := newFixture(t)
+	klog := filepath.Join(t.TempDir(), "kimi.log")
+	t.Setenv("AGENTLINK_STUB_KIMI", klog)
+	limit := filepath.Join(t.TempDir(), "limit.json")
+	t.Setenv("AGENTLINK_STUB_LIMIT", limit)
+	t.Setenv("AGENTLINK_STUB_LIMIT_ONCE", "1")
+	f.cfg.Harnesses = map[string]Harness{
+		"claude": {Type: "sdk", Fallback: []string{"kimi"}, FallbackOn: []string{"seven_day"}, FallbackWaitSec: 600},
+		"kimi":   {Type: "kimi", Command: []string{os.Args[0]}},
+	}
+	if err := f.cfg.checkHarnesses(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := func(text string) string {
+		return w.handle(context.Background(), proto.Task{ID: "t", RoomID: "R1", UserID: "U1", Text: text})
+	}
+	if r := task("first"); !strings.HasPrefix(r, "echo: first") {
+		t.Fatalf("before the limit: %q", r)
+	}
+
+	// A five-hour limit that lifts in five minutes is waited out: the room is told, kimi is not called.
+	five := time.Now().Add(2 * time.Hour).Truncate(time.Second)
+	w.now = func() time.Time { return five.Add(-5 * time.Minute) }
+	os.WriteFile(limit, fmt.Appendf(nil, `{"type":"five_hour","resets_at":%d}`, five.Unix()), 0o600)
+	if r := task("second"); !strings.Contains(r, "5-hour limit (`five_hour`)") || lines(t, klog) != 0 || lines(t, f.log) != 2 {
+		t.Fatalf("short wait: %q, %d kimi runs, %d sdk runs", r, lines(t, klog), lines(t, f.log))
+	}
+
+	// The same limit seen two hours before it lifts is longer than ten minutes: kimi takes the prompt.
+	w.now = func() time.Time { return five.Add(-2 * time.Hour) }
+	if r := task("third"); !strings.Contains(r, "kimi: third") || lines(t, klog) != 1 || lines(t, f.log) != 2 {
+		t.Fatalf("long wait: %q, %d kimi runs, %d sdk runs", r, lines(t, klog), lines(t, f.log))
+	}
+
+	// A limit that did not say when it lifts counts as far off.
+	if !w.fallsBackOn("claude", Limit{Name: "five_hour"}) {
+		t.Fatal("unknown reset should fall back")
+	}
+	if err := (&Config{Harnesses: map[string]Harness{"x": {Type: "kimi", FallbackWaitSec: -1}}}).checkHarnesses(); err == nil {
+		t.Fatal("negative fallback_wait_sec accepted")
+	}
+}
+
 // TestResumeFallbackKeepsTheSession: a fallback that sets resume continues the very session the
 // limited harness was running — same id, continued rather than re-sent — and a turn after that
 // goes back to the room's own harness on the same session once its limit lifts.

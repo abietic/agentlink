@@ -57,7 +57,8 @@ func (w *Worker) limitedLocked(h string) (Limit, bool) {
 // fallsBackOn says whether h's fallback list takes over at limit l. A harness with no
 // fallback_on falls back at any limit; one that lists limits (matched as a prefix, so
 // "seven_day" covers the scoped weekly windows) falls back only at those and waits out the
-// rest. An unnamed limit falls back only for a harness that listed none.
+// rest — unless fallback_wait_sec is set and the limit lifts later than that, or did not say
+// when. An unnamed limit falls back only for a harness that listed none.
 func (w *Worker) fallsBackOn(h string, l Limit) bool {
 	on := w.cfg.Harnesses[h].FallbackOn
 	if len(on) == 0 {
@@ -67,6 +68,9 @@ func (w *Worker) fallsBackOn(h string, l Limit) bool {
 		if l.Name != "" && strings.HasPrefix(l.Name, p) {
 			return true
 		}
+	}
+	if wait := w.cfg.Harnesses[h].FallbackWaitSec; wait > 0 {
+		return l.ResetsAt.IsZero() || l.ResetsAt.Sub(w.now()) > time.Duration(wait)*time.Second
 	}
 	return false
 }

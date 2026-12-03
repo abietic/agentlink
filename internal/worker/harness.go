@@ -36,6 +36,11 @@ type Harness struct {
 	// a short window is usually worth waiting out, and serving it elsewhere costs a session.
 	FallbackOn []string `json:"fallback_on"`
 
+	// FallbackWaitSec bounds that wait: a limit fallback_on does not list is still served by
+	// the fallback when it lifts more than this many seconds from now, or did not say when.
+	// 0 (the default) always waits it out.
+	FallbackWaitSec int `json:"fallback_wait_sec"`
+
 	// Resume lets this harness continue the session the harness that just hit its limit was
 	// running, instead of starting a new one: the same Claude Code session — history, tools,
 	// working directory — with this harness's own model. Only an sdk harness can, because the
@@ -113,6 +118,9 @@ func (c *Config) checkHarnesses() error {
 		}
 		if h.Resume && h.Type != "sdk" {
 			return fmt.Errorf(`harness %q: resume is only for an sdk harness; another type cannot continue a Claude Code session`, name)
+		}
+		if h.FallbackWaitSec < 0 {
+			return fmt.Errorf(`harness %q: fallback_wait_sec must not be negative`, name)
 		}
 		for _, on := range h.FallbackOn {
 			if strings.TrimSpace(on) == "" {
