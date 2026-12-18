@@ -68,6 +68,10 @@ func (w *Worker) verifyTanka(t *proto.Task) error {
 	t.SenderType = ev.SenderType
 	t.Text = tanka.PromptText(ev.Text, w.cfg.TankaMentions, ev.SenderType == "bot")
 	t.Attachments = attachmentsFromRaw(ev.Attachments)
+	t.QuotedText, t.QuotedFrom = "", ""
+	if q := ev.ReplyMessage; q != nil {
+		t.QuotedText, t.QuotedFrom = q.Text, q.SenderName
+	}
 	if reply := ev.ReplyMessageID(); reply != "" {
 		t.ReplyMessageID = reply
 	} else {

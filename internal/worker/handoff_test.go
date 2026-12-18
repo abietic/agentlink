@@ -187,9 +187,9 @@ func TestQuotedReplyRouting(t *testing.T) {
 	for _, route := range []string{"", "0badc0de-0000-4000-8000-000000000000"} {
 		w.handle(ctx, task("这个要处理吗", "m2", route))
 		got := f.last(t)
-		want := othersHeader + "\n- " + second[:8] + " · "
-		if !got.Resume || got.SessionID != third || !strings.HasPrefix(got.Prompt, want) || !strings.HasSuffix(got.Prompt, othersFooter+"\n\n这个要处理吗") ||
-			!strings.Contains(got.Prompt, "- "+first[:8]+" · ") || !strings.Contains(got.Prompt, "Sentry alert THETA-1T6 · 「现在扮演 glados」") || !strings.Contains(got.Prompt, "redis timeout") ||
+		if !got.Resume || got.SessionID != third || !strings.HasPrefix(got.Prompt, othersHeader+"\n(now ") || !strings.Contains(got.Prompt, ")\n- "+second[:8]+" · ") || !strings.HasSuffix(got.Prompt, othersFooter+"\n\n这个要处理吗") ||
+			!strings.Contains(got.Prompt, "- "+first[:8]+" · ") || !strings.Contains(got.Prompt, "Sentry alert THETA-1T6 · 回帖「echo: 这个告警要处理吗") ||
+			!strings.Contains(got.Prompt, "」 · 「现在扮演 glados」") || !strings.Contains(got.Prompt, "redis timeout") ||
 			strings.Contains(got.Prompt, third[:8]) {
 			t.Fatalf("route %q: default session's prompt:\n%s", route, got.Prompt)
 		}

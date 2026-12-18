@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"agentlink/internal/proto"
@@ -26,12 +27,35 @@ import (
 
 // handoffRule is appended to every sdk harness's system prompt. It never changes, so it does
 // not break the prompt cache, and it only acts on a prompt that starts with othersHeader.
-const handoffRule = `This session is driven from a Tanka group chat through AgentLink. A message may begin with a block headed "[AgentLink] Other sessions in this room". When it does, and the message is clearly unrelated to this session but clearly about one of the sessions in that block, reply with exactly one line, [[handoff <id>]], with that session's id from the block, and do nothing else. If you are not sure, answer the message normally and ignore the block.`
+const handoffRule = `This session is driven from a Tanka group chat through AgentLink. A message may begin with a block headed "[AgentLink] Other sessions in this room". When it does, and the message is clearly unrelated to this session but clearly about one of the sessions in that block, reply with exactly one line, [[handoff <id>]], with that session's id from the block, and do nothing else. A message is about a listed session when it names what that session's last reply or recent prompts are about, or when it points at the room's latest bot reply ("刚才那个", "这个告警", "上面那条") and that reply is the listed session's, being newer than anything this session said. If you are not sure, answer the message normally and ignore the block.`
 
 const (
-	othersHeader = "[AgentLink] Other sessions in this room (id · last used · title · recent prompts, newest last):"
+	othersHeader = "[AgentLink] Other sessions in this room (id · last used · title · last reply · recent prompts, newest last):"
 	othersFooter = "[End of list. The message from the room follows.]"
 )
+
+// contextBlocks are the blocks the worker may put before a prompt, by the start of their
+// header and their footer line, in the order they go: userPrompt cuts them off again.
+var contextBlocks = [][2]string{
+	{quotedHeader, quotedFooter},
+	{recentHeader, recentFooter},
+	{othersHeader[:len("[AgentLink] Other sessions in this room")], othersFooter},
+}
+
+// stripContext cuts the worker's blocks off the start of a prompt.
+func stripContext(text string) string {
+	for again := true; again; {
+		again = false
+		for _, b := range contextBlocks {
+			if strings.HasPrefix(text, b[0]) {
+				if _, rest, ok := strings.Cut(text, b[1]); ok {
+					text, again = strings.TrimLeft(rest, "\n"), true
+				}
+			}
+		}
+	}
+	return text
+}
 
 // withHandoffRule adds handoffRule to sdk_options' systemPrompt: after the append of a preset
 // prompt, or after a custom prompt string. Without a systemPrompt it sets Claude Code's preset.
@@ -89,14 +113,25 @@ func parseHandoff(text string) (string, bool) {
 // session's title is set early and goes stale when the room keeps reusing it.
 const recentPrompts = 3
 
-// promptOrHandOff runs a prompt in the room's current session, offering it the room's
-// other sessions to hand it on to.
-func (w *Worker) promptOrHandOff(ctx context.Context, t proto.Task, prompt string) string {
-	others := w.othersBlock(t.RoomID)
-	if others == "" {
-		return w.prompt(ctx, t, Run{Prompt: prompt}, true)
+// mayHandOff reports whether t is a person's mention: only those are offered a hand-off and
+// given the room's context. Bots hand work to each other on purpose.
+func (w *Worker) mayHandOff(t proto.Task) bool {
+	return t.Trigger == "" && t.SenderType != "bot" && !slices.Contains(w.cfg.AllowedBots, t.UserID)
+}
+
+// promptOrHandOff runs run, offering it the room's other sessions to hand it on to. A run that
+// names no session runs in the room's current one, which it may change; one that names a
+// session runs there and leaves the room's selection alone.
+func (w *Worker) promptOrHandOff(ctx context.Context, t proto.Task, run Run) string {
+	prompt, current := run.Prompt, run.SessionID == ""
+	self := run.SessionID
+	if current {
+		w.mu.Lock()
+		self = w.roomLocked(t.RoomID).SessionID
+		w.mu.Unlock()
 	}
-	reply, out := w.run(ctx, t, Run{Prompt: prompt, Others: others}, true)
+	run.Others = w.othersBlock(t.RoomID, self)
+	reply, out := w.run(ctx, t, run, current)
 	if !out.handedOn {
 		return reply
 	}
@@ -120,14 +155,16 @@ func (w *Worker) promptOrHandOff(ctx context.Context, t proto.Task, prompt strin
 		Route: fmt.Sprintf("由会话 `%s` 转到 `%s`", short(from), short(to.ID))}, false)
 }
 
-// othersBlock lists the room's most recent sessions other than its current one, to go before a
-// prompt, or returns "" when the room has no current session or no other.
-func (w *Worker) othersBlock(roomID string) string {
+// othersBlock lists the room's most recent sessions other than self, to go before a prompt, or
+// returns "" when self is "" (the room has no session yet) or the room has no other. Each line
+// has the first line of the session's last reply, which says what a triggered session is
+// about better than the alert text that started it.
+func (w *Worker) othersBlock(roomID, self string) string {
 	w.mu.Lock()
 	rs := w.roomLocked(roomID)
 	var others []Session
 	for _, s := range rs.Sessions {
-		if rs.SessionID != "" && s.ID != rs.SessionID && len(others) < otherSessions {
+		if self != "" && s.ID != self && len(others) < otherSessions {
 			others = append(others, s)
 		}
 	}
@@ -137,9 +174,19 @@ func (w *Worker) othersBlock(roomID string) string {
 	}
 	var b strings.Builder
 	b.WriteString(othersHeader + "\n")
+	fmt.Fprintf(&b, "(now %s)\n", w.now().Local().Format("01-02 15:04"))
 	for _, s := range others {
-		title, recent := claudeSummary(w.claudeDir, s.Workdir, s.ID, w.notTyped)
+		skip := w.notTyped
+		if s.Trigger != "" {
+			// A triggered session's first prompt is the alert text; nobody typed it.
+			start := strings.TrimSuffix(s.Title, "…")
+			skip = func(p string) bool { return w.notTyped(p) || start != "" && strings.HasPrefix(p, start) }
+		}
+		title, recent := claudeSummary(w.claudeDir, s.Workdir, s.ID, skip)
 		fmt.Fprintf(&b, "- %s · %s · %s", short(s.ID), s.LastUsed.Local().Format("01-02 15:04"), preview(cmp.Or(title, s.Title), 60))
+		if s.Reply != "" {
+			fmt.Fprintf(&b, " · 回帖「%s」", preview(s.Reply, 60))
+		}
 		for _, p := range recent {
 			fmt.Fprintf(&b, " · 「%s」", preview(p, 40))
 		}
@@ -234,12 +281,7 @@ func userPrompt(line []byte) string {
 		}
 		text = strings.Join(parts, " ")
 	}
-	if strings.HasPrefix(text, othersHeader[:len("[AgentLink] Other sessions in this room")]) {
-		if _, rest, ok := strings.Cut(text, othersFooter); ok {
-			text = rest
-		}
-	}
-	return strings.Join(strings.Fields(text), " ")
+	return strings.Join(strings.Fields(stripContext(text)), " ")
 }
 
 // injected is a prompt that opens with a tag, as Claude Code's own messages do: a background

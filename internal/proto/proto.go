@@ -74,6 +74,13 @@ type Task struct {
 	Command string `json:"command,omitempty"`
 	// Reply is the Envelope's Reply, kept by the worker to send back with the result.
 	Reply []byte `json:"-"`
+	// QuotedText and QuotedFrom are the text and sender name of the message the mention
+	// quotes, from Tanka's event.reply_message. The worker fills them from a signed event
+	// only; the server cannot set them.
+	QuotedText string `json:"-"`
+	QuotedFrom string `json:"-"`
+	// RouteNote, when the worker inferred RouteSessionID itself, says how, for the footer.
+	RouteNote string `json:"-"`
 }
 
 type Attachment struct {
