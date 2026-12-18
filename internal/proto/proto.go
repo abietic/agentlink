@@ -79,6 +79,10 @@ type Task struct {
 	// only; the server cannot set them.
 	QuotedText string `json:"-"`
 	QuotedFrom string `json:"-"`
+	// Earlier are the sender's own messages in the room before this one, oldest first, as
+	// the signed Tanka event lists them (previous_messages); the worker fills them, never the
+	// server.
+	Earlier []EarlierMessage `json:"-"`
 	// RouteNote, when the worker inferred RouteSessionID itself, says how, for the footer.
 	RouteNote string `json:"-"`
 }
@@ -154,4 +158,10 @@ func CutWord(s string) (word, rest string) {
 // Keyword normalizes a command word: case-insensitive, with an optional leading "/".
 func Keyword(word string) string {
 	return strings.ToLower(strings.TrimPrefix(word, "/"))
+}
+
+// EarlierMessage is one of a sender's messages before the one a task came from.
+type EarlierMessage struct {
+	Text string
+	At   time.Time // zero when the event did not say
 }
