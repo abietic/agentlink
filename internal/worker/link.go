@@ -223,12 +223,25 @@ func (w *Worker) linkLocked(trigger, key, branch, unrun string) {
 			add += r.fires
 			delete(w.linkRun, tk)
 		}
+		if w.briefedLocked(trigger, key, meta.At) {
+			// The room already has a brief for this firing: count it, add no second line.
+			if r := w.links[tk]; r != nil && r.Room == tr.RoomID {
+				r.Fires += add
+				w.saveLinksLocked()
+			}
+			log.Printf("trigger %s: %s ended silent; its brief stands for it", trigger, key)
+			return
+		}
 	case linkUnrun:
 		// An item held back before its dedupe was checked may be a thread analysed within
 		// dedupe_sec: it would not have run anyway, so it is answered like a dedupe.
 		if r := w.links[tk]; r != nil && r.Room == tr.RoomID && w.now().Sub(r.PostedAt) < time.Duration(tr.DedupeSec)*time.Second {
 			branch = linkDedupe
 			break
+		}
+		if w.briefedLocked(trigger, key, meta.At) {
+			log.Printf("trigger %s: %s did not run; its brief stands for it", trigger, key)
+			return
 		}
 		if tr.Link.on(linkUnrun) {
 			w.linkUnrun[trigger] = append(w.linkUnrun[trigger], unrunItem{ref: meta.Ref, why: unrun})
@@ -407,8 +420,12 @@ func (w *Worker) sendNoteText(ctx context.Context, n linkNote) error {
 	return err
 }
 
-func linkKey(session string, now time.Time) string {
-	return "link/" + cmpOrStr(session, "-") + "/" + strconv.FormatInt(now.UnixNano(), 36)
+func linkKey(session string, now time.Time) string { return noteKey(linkTrigger, session, now) }
+
+// noteKey is the key a worker-built post (a link note, a brief) travels under: its kind, the
+// session it belongs to ("-" for none) and a time that makes it unique.
+func noteKey(kind, session string, now time.Time) string {
+	return kind + "/" + cmpOrStr(session, "-") + "/" + strconv.FormatInt(now.UnixNano(), 36)
 }
 
 func cmpOrStr(a, b string) string {
@@ -420,9 +437,13 @@ func cmpOrStr(a, b string) string {
 
 // linkKeySession is the session a note's key carries, "" for none; ok is false for a key
 // that is not a note's.
-func linkKeySession(key string) (string, bool) {
+func linkKeySession(key string) (string, bool) { return noteKeySession(linkTrigger, key) }
+
+// noteKeySession is the session a key of kind carries, "" for none; ok is false for a key that
+// is not one of kind's.
+func noteKeySession(kind, key string) (string, bool) {
 	parts := strings.Split(key, "/")
-	if len(parts) != 3 || parts[0] != "link" || parts[2] == "" {
+	if len(parts) != 3 || parts[0] != kind || parts[2] == "" {
 		return "", false
 	}
 	if parts[1] == "-" {

@@ -32,8 +32,9 @@ type runRecord struct {
 	Turns   int     `json:"turns,omitempty"`
 	CostUSD float64 `json:"cost_usd,omitempty"`
 	// a result
-	Bytes int    `json:"bytes,omitempty"`
-	Error string `json:"error,omitempty"` // why the server did not take it
+	Bytes  int    `json:"bytes,omitempty"`
+	DryRun bool   `json:"dry_run,omitempty"` // a brief that was only logged
+	Error  string `json:"error,omitempty"`   // why the server did not take it
 }
 
 func (w *Worker) runLogPath() string { return filepath.Join(w.cfg.StateDir, "runs.jsonl") }
