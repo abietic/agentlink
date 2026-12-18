@@ -45,6 +45,9 @@ type Trigger struct {
 	// Themes colors a reply by its content: the first line that starts with one of these
 	// labels (ignoring leading markdown emphasis) gets that Tanka theme. Longest label wins.
 	Themes map[string]string `json:"themes"`
+	// Link, when set, answers items that were not analysed with a one-line note pointing at
+	// the last analysis of the same thread; see Link.
+	Link *Link `json:"link"`
 }
 
 // item is one line of a trigger command's output.
@@ -55,6 +58,11 @@ type item struct {
 	// Skip, when set, says why the command chose not to raise this item (it is resolved, say).
 	// It is not run; it is marked seen and, with a digest, listed there with this reason.
 	Skip string `json:"skip,omitempty"`
+	// Ref, Thread and QuietSec say what the item is about, for Link: what to call it, what
+	// makes two items the same problem, and how long the source stays quiet after firing.
+	Ref      string `json:"ref,omitempty"`
+	Thread   string `json:"thread,omitempty"`
+	QuietSec int    `json:"quiet_sec,omitempty"`
 }
 
 // marksKeep bounds how long dedupe marks are kept.
@@ -75,6 +83,9 @@ func (c *Config) checkTriggers() error {
 		}
 		if tr.Name == digestTrigger {
 			return fmt.Errorf("triggers[%d]: %q is the suppression digest's name", i, digestTrigger)
+		}
+		if tr.Name == linkTrigger {
+			return fmt.Errorf("triggers[%d]: %q is the link notes' name", i, linkTrigger)
 		}
 		seen[tr.Name] = true
 		if len(tr.Command) > 0 && tr.RoomID == "" {
@@ -99,6 +110,9 @@ func (c *Config) checkTriggers() error {
 		}
 		if tr.MaxPerMin == 0 {
 			tr.MaxPerMin = defaultMaxPerMin
+		}
+		if err := c.checkLink(tr); err != nil {
+			return err
 		}
 		for label, theme := range tr.Themes {
 			if label == "" || !slices.Contains(tanka.Themes, theme) {
@@ -159,7 +173,7 @@ func (w *Worker) admitTrigger(tr *Trigger, t proto.Task, retry bool) error {
 	defer w.mu.Unlock()
 	mark := "ran/" + tr.Name + "/" + t.Key
 	if last, ok := w.marks[mark]; ok && !retry && t.Key != "" && w.now().Sub(last) < time.Duration(tr.DedupeSec)*time.Second {
-		return fmt.Errorf("key %s already ran at %s", t.Key, last.Local().Format("15:04"))
+		return fmt.Errorf("key %s %w at %s", t.Key, errAlreadyRan, last.Local().Format("15:04"))
 	}
 	// The burst gate comes before the mark: an item it refuses is still marked, so the poll
 	// does not hand it back every minute, and counted, so the trigger's next reply says how
@@ -168,11 +182,12 @@ func (w *Worker) admitTrigger(tr *Trigger, t proto.Task, retry bool) error {
 	if err := w.burstLocked(tr); err != nil && !retry {
 		w.setMarkLocked(mark, w.now())
 		w.tgDrop[tr.Name]++
-		w.suppressLocked(tr.Name, t.Key, whyBurst, t.Text)
+		w.notTriagedLocked(tr.Name, t.Key, linkUnrun, whyBurst, unrunBurst, t.Text)
 		return err
 	}
 	w.setMarkLocked(mark, w.now())
 	w.tgLoad[tr.Name]++
+	w.linkAdmittedLocked(tr, t.ID, t.Key)
 	if w.recovery(tr.Name) != nil {
 		w.trackLocked(t)
 	}
@@ -311,19 +326,20 @@ func (w *Worker) scan(ctx context.Context, tr Trigger) error {
 		listed[it.Key] = true
 		mark := "seen/" + tr.Name + "/" + it.Key
 		w.mu.Lock()
+		w.learnLocked(&tr, it)
 		last, seen := w.marks[mark]
 		stale := !seen && w.now().Sub(it.At) > time.Duration(tr.MaxAgeSec)*time.Second
 		if stale {
 			w.setMarkLocked(mark, it.At)
 			if !w.unwaitLocked(tr.Name, it.Key, "went stale") && it.Skip == "" {
-				w.suppressLocked(tr.Name, it.Key, whyStale, it.Text)
+				w.notTriagedLocked(tr.Name, it.Key, linkUnrun, whyStale, unrunStale, it.Text)
 			}
 		}
 		fresh := !stale && (!seen || it.At.After(last))
 		if fresh && it.Skip != "" {
 			w.setMarkLocked(mark, it.At)
 			w.unwaitLocked(tr.Name, it.Key, "")
-			w.suppressLocked(tr.Name, it.Key, fmt.Sprintf(whySkip, it.Skip), it.Text)
+			w.notTriagedLocked(tr.Name, it.Key, linkResolved, fmt.Sprintf(whySkip, it.Skip), "", it.Text)
 			fresh = false
 		}
 		w.mu.Unlock()
@@ -367,6 +383,10 @@ func (w *Worker) scan(ctx context.Context, tr Trigger) error {
 			w.unwaitLocked(tr.Name, k, "left the list")
 		}
 	}
+	if tr.Link != nil {
+		w.flushUnrunLocked(&tr)
+		w.linkPruneLocked()
+	}
 	w.mu.Unlock()
 	return nil
 }
@@ -383,7 +403,11 @@ func (w *Worker) unwaitLocked(trigger, key, why string) bool {
 		return true
 	}
 	w.tgDrop[trigger]++
-	w.suppressLocked(trigger, key, fmt.Sprintf(whyHeld, why), text)
+	unrun := unrunBurst
+	if why == "went stale" {
+		unrun = unrunStale
+	}
+	w.notTriagedLocked(trigger, key, linkUnrun, fmt.Sprintf(whyHeld, why), unrun, text)
 	log.Printf("trigger %s: dropped %s: it %s before there was room", trigger, key, why)
 	return true
 }
