@@ -151,6 +151,12 @@ type Worker struct {
 	linkQ     chan linkNote
 	notes     noteSender
 
+	// Briefs (see brief.go): those waiting for their time, what each trigger sent in the last
+	// minute, and the firings a live brief went out for.
+	briefQ    chan briefJob
+	briefRuns map[string][]time.Time
+	briefedAt map[string]time.Time
+
 	runLogMu sync.Mutex
 }
 
@@ -192,6 +198,10 @@ func New(cfg Config) (*Worker, error) {
 		linkDone:  map[string]string{},
 		linkUnrun: map[string][]unrunItem{},
 		linkQ:     make(chan linkNote, 32),
+
+		briefQ:    make(chan briefJob, 32),
+		briefRuns: map[string][]time.Time{},
+		briefedAt: map[string]time.Time{},
 	}
 	w.notes = w.sendNoteText
 	for name, h := range cfg.Harnesses {
@@ -303,6 +313,10 @@ func (w *Worker) Run(ctx context.Context) error {
 		w.wg.Add(1)
 		go w.linkLoop(ctx)
 	}
+	if w.cfg.briefed() {
+		w.wg.Add(1)
+		go w.briefLoop(ctx)
+	}
 	backoff := time.Second
 	var err error
 	for ctx.Err() == nil {
@@ -390,6 +404,12 @@ func (w *Worker) dispatch(ctx context.Context, t proto.Task) {
 		// a linked trigger posts to. The session it points to goes with the post, so a reply
 		// quoting the note is routed to that analysis.
 		go w.post(t, w.acceptNote(t))
+		return
+	}
+	if t.Trigger == briefTrigger {
+		// A brief, back from the server: post it as it is, with no run, and only to a room a
+		// live brief trigger posts to.
+		go w.post(t, w.acceptBrief(t))
 		return
 	}
 	if t.Trigger != "" {
@@ -593,7 +613,9 @@ func (w *Worker) post(t proto.Task, text string) {
 	w.mu.Lock()
 	res := proto.Result{Text: text, SessionID: w.sessionOf[t.ID]}
 	delete(w.sessionOf, t.ID)
-	if strings.TrimSpace(text) != "" && t.RoomID != "" {
+	// A brief that belongs to no session is not a turn of any conversation: it leaves the
+	// room's last post alone, so a follow-up still goes to the analysis posted before it.
+	if strings.TrimSpace(text) != "" && t.RoomID != "" && (t.Trigger != briefTrigger || res.SessionID != "") {
 		w.roomLocked(t.RoomID).LastPost = &LastPost{Session: res.SessionID, At: w.now()}
 		w.saveLocked(t.RoomID)
 	}

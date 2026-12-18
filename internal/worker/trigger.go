@@ -48,6 +48,9 @@ type Trigger struct {
 	// Link, when set, answers items that were not analysed with a one-line note pointing at
 	// the last analysis of the same thread; see Link.
 	Link *Link `json:"link"`
+	// Brief, when set, posts a script-built summary of each new firing next to the source's
+	// own card; see Brief.
+	Brief *Brief `json:"brief"`
 }
 
 // item is one line of a trigger command's output.
@@ -63,6 +66,8 @@ type item struct {
 	Ref      string `json:"ref,omitempty"`
 	Thread   string `json:"thread,omitempty"`
 	QuietSec int    `json:"quiet_sec,omitempty"`
+	// Brief carries the structured fields a brief is built from; see Brief.
+	Brief *briefFields `json:"brief,omitempty"`
 }
 
 // marksKeep bounds how long dedupe marks are kept.
@@ -86,6 +91,9 @@ func (c *Config) checkTriggers() error {
 		}
 		if tr.Name == linkTrigger {
 			return fmt.Errorf("triggers[%d]: %q is the link notes' name", i, linkTrigger)
+		}
+		if tr.Name == briefTrigger {
+			return fmt.Errorf("triggers[%d]: %q is the briefs' name", i, briefTrigger)
 		}
 		seen[tr.Name] = true
 		if len(tr.Command) > 0 && tr.RoomID == "" {
@@ -112,6 +120,9 @@ func (c *Config) checkTriggers() error {
 			tr.MaxPerMin = defaultMaxPerMin
 		}
 		if err := c.checkLink(tr); err != nil {
+			return err
+		}
+		if err := c.checkBrief(tr); err != nil {
 			return err
 		}
 		for label, theme := range tr.Themes {
@@ -342,6 +353,9 @@ func (w *Worker) scan(ctx context.Context, tr Trigger) error {
 			w.notTriagedLocked(tr.Name, it.Key, linkResolved, fmt.Sprintf(whySkip, it.Skip), "", it.Text)
 			fresh = false
 		}
+		if fresh {
+			w.briefLocked(&tr, it)
+		}
 		w.mu.Unlock()
 		if !fresh {
 			continue
@@ -386,6 +400,9 @@ func (w *Worker) scan(ctx context.Context, tr Trigger) error {
 	if tr.Link != nil {
 		w.flushUnrunLocked(&tr)
 		w.linkPruneLocked()
+	}
+	if tr.Brief != nil {
+		w.briefPruneLocked()
 	}
 	w.mu.Unlock()
 	return nil
