@@ -79,6 +79,16 @@ type MentionEvent struct {
 	// Message is the mention's own message snapshot, sent since late 2026-11; older events
 	// have none. It never holds the text of a message it quotes.
 	Message *MessageSnapshot `json:"message"`
+	// ReplyMessage is the message the mention quotes, text included, sent since 2026-11-26
+	// to apps with only an incoming webhook too; nil when it quotes nothing.
+	ReplyMessage *QuotedMessage `json:"reply_message"`
+}
+
+// QuotedMessage is the part of event.reply_message this project uses.
+type QuotedMessage struct {
+	MessageID  string `json:"message_id"`
+	SenderName string `json:"sender_name"`
+	Text       string `json:"text"`
 }
 
 // MessageSnapshot is the part of Tanka's public message structure this project uses.
@@ -90,10 +100,13 @@ type MessageSnapshot struct {
 // ReplyMessageID is the id of the message the mention quotes, or "" for one that quotes
 // nothing or comes from before Tanka sent event.message.
 func (e MentionEvent) ReplyMessageID() string {
-	if e.Message == nil {
-		return ""
+	if e.Message != nil && e.Message.ReplyMessageID != "" {
+		return e.Message.ReplyMessageID
 	}
-	return e.Message.ReplyMessageID
+	if e.ReplyMessage != nil {
+		return e.ReplyMessage.MessageID
+	}
+	return ""
 }
 
 // Attachment is the part of an attachments item this project uses. Tanka also sends

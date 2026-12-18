@@ -28,6 +28,9 @@ type Run struct {
 	// Others lists the room's other sessions for a hand-off (see handoff.go). It goes before
 	// Prompt only on a harness that has the hand-off rule; runners ignore it.
 	Others string
+	// Context goes before Prompt (and Others) on every harness: the message a person's
+	// prompt quotes and the room's recent triggered items (see recent.go). Runners ignore it.
+	Context string
 }
 
 type RunResult struct {

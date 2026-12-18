@@ -44,10 +44,7 @@ func TestMain(m *testing.M) {
 		json.NewEncoder(f).Encode(req)
 		f.Close()
 		// Control words are read past any list of other sessions put before the message.
-		word := req.Prompt
-		if _, msg, ok := strings.Cut(word, othersFooter+"\n\n"); ok && strings.HasPrefix(word, othersHeader) {
-			word = msg
-		}
+		word := stripContext(req.Prompt)
 		if word == "sleep" {
 			time.Sleep(5 * time.Second)
 		}

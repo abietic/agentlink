@@ -48,6 +48,8 @@ type Session struct {
 	Title    string    `json:"title"` // start of the first prompt
 	LastUsed time.Time `json:"last_used"`
 	Harness  string    `json:"harness,omitempty"` // empty: legacyHarness
+	Trigger  string    `json:"trigger,omitempty"` // the trigger that started it, if one did
+	Reply    string    `json:"reply,omitempty"`   // first line of its last reply, see replyLine
 }
 
 // RoomState is what a room has selected on this device.
@@ -56,6 +58,15 @@ type RoomState struct {
 	Harness   string    `json:"harness,omitempty"`    // empty: the config's default
 	SessionID string    `json:"session_id,omitempty"` // continued by default; empty = next prompt starts one
 	Sessions  []Session `json:"sessions,omitempty"`   // most recent first
+	LastPost  *LastPost `json:"last_post,omitempty"`  // the worker's last post to the room
+}
+
+// LastPost is when the worker last posted to a room, and the session the post came from ("" for
+// a post no session made, such as a digest). A prompt that names no session and quotes nothing
+// goes to that session for a while after it (see inferRoute).
+type LastPost struct {
+	Session string    `json:"session,omitempty"`
+	At      time.Time `json:"at"`
 }
 
 // Identity is this device's registration with one server.
@@ -407,6 +418,7 @@ func (w *Worker) dispatch(ctx context.Context, t proto.Task) {
 		go w.send(t, w.query(t.RoomID, cmd.name)) // read-only, so it answers even while a prompt runs
 		return
 	}
+	w.inferRoute(&t)
 	if !w.enqueue(ctx, w.queueKey(t), t) {
 		if t.Trigger != "" {
 			w.triggerFinished(t.Trigger, "", false) // it will not run, so its slot must go back
@@ -581,6 +593,10 @@ func (w *Worker) post(t proto.Task, text string) {
 	w.mu.Lock()
 	res := proto.Result{Text: text, SessionID: w.sessionOf[t.ID]}
 	delete(w.sessionOf, t.ID)
+	if strings.TrimSpace(text) != "" && t.RoomID != "" {
+		w.roomLocked(t.RoomID).LastPost = &LastPost{Session: res.SessionID, At: w.now()}
+		w.saveLocked(t.RoomID)
+	}
 	w.mu.Unlock()
 	if tr := w.trigger(t.Trigger); tr != nil {
 		res.Theme = theme(tr.Themes, text)
@@ -684,7 +700,12 @@ func (w *Worker) handle(ctx context.Context, t proto.Task) string {
 		if _, err := resolveWorkdir(w.cfg.WorkdirRoots, "/", s.Workdir); err != nil {
 			return "Cannot continue: " + err.Error()
 		}
-		return w.prompt(ctx, t, Run{Harness: s.harness(), Workdir: s.Workdir, SessionID: s.ID, Resume: true, Prompt: text, Route: route}, false)
+		run := Run{Harness: s.harness(), Workdir: s.Workdir, SessionID: s.ID, Resume: true, Prompt: text, Route: route}
+		if t.RouteNote == routeLastPost && w.mayHandOff(t) {
+			// Only a guess from timing: the session may still hand the prompt on.
+			return w.promptOrHandOff(ctx, t, run)
+		}
+		return w.prompt(ctx, t, run, false)
 	}
 	cmd := parseCommand(t.Text)
 	switch cmd.name {
@@ -706,8 +727,8 @@ func (w *Worker) handle(ctx context.Context, t proto.Task) string {
 		}
 	}
 	// A bot's mention is not offered a hand-off: bots hand work to each other on purpose.
-	if cmd.name == "prompt" && t.SenderType != "bot" && !slices.Contains(w.cfg.AllowedBots, t.UserID) {
-		return w.promptOrHandOff(ctx, t, cmd.prompt)
+	if cmd.name == "prompt" && w.mayHandOff(t) {
+		return w.promptOrHandOff(ctx, t, Run{Prompt: cmd.prompt})
 	}
 	return w.prompt(ctx, t, Run{Prompt: cmd.prompt}, true)
 }
@@ -730,7 +751,8 @@ func (w *Worker) target(t proto.Task) (s Session, text, route string, ok bool) {
 	if !ok {
 		return Session{}, "", "", false
 	}
-	return s, strings.TrimSpace(t.Text), fmt.Sprintf("按引用的消息接到会话 `%s`", short(s.ID)), true
+	note := cmp.Or(t.RouteNote, "按引用的消息接到会话 `%s`")
+	return s, strings.TrimSpace(t.Text), fmt.Sprintf(note, short(s.ID)), true
 }
 
 // addressed reports whether text starts with the id (or a 6+ character prefix of it) of one
@@ -825,6 +847,9 @@ func (w *Worker) run(ctx context.Context, t proto.Task, run Run, current bool) (
 	}
 	if t.Trigger == "" {
 		run.UserID = t.UserID
+		if w.mayHandOff(t) && run.Context == "" {
+			run.Context = w.quotedBlock(t) + w.recentBlock(t.RoomID)
+		}
 	}
 	text := cmp.Or(run.Prompt, "(image)")
 	if current {
@@ -864,6 +889,7 @@ func (w *Worker) run(ctx context.Context, t proto.Task, run Run, current bool) (
 				r.Prompt = cmp.Or(hh.ResumePrompt, defaultResumePrompt)
 			}
 		}
+		replaced := r.Resume && promptTaken && h != run.Harness
 		promptTaken = false
 		w.mu.Lock()
 		l, limited := w.limitedLocked(h)
@@ -881,6 +907,9 @@ func (w *Worker) run(ctx context.Context, t proto.Task, run Run, current bool) (
 		handoff := r.Others != "" && w.handsOff(h)
 		if handoff {
 			r.Prompt = r.Others + r.Prompt
+		}
+		if !replaced {
+			r.Prompt = r.Context + r.Prompt
 		}
 		// A resumed fallback only stands in: the session is still the room's harness's, so a
 		// later turn goes back to it (resuming) once its limit lifts.
@@ -988,7 +1017,8 @@ func (w *Worker) attempt(ctx context.Context, t proto.Task, run Run, current boo
 		if current {
 			rs.SessionID = sid
 		}
-		rs.remember(Session{ID: sid, Workdir: run.Workdir, Title: preview(text, 40), LastUsed: w.now(), Harness: home})
+		rs.remember(Session{ID: sid, Workdir: run.Workdir, Title: preview(text, 40), LastUsed: w.now(), Harness: home,
+			Trigger: t.Trigger, Reply: replyLine(res, err)})
 		w.saveLocked(t.RoomID)
 		w.sessionOf[t.ID] = sid
 	}
@@ -1160,6 +1190,8 @@ func (rs *RoomState) remember(s Session) {
 			if x.Title != "" {
 				out[0].Title = x.Title
 			}
+			out[0].Trigger = cmp.Or(x.Trigger, s.Trigger)
+			out[0].Reply = cmp.Or(s.Reply, x.Reply)
 			continue
 		}
 		if len(out) < maxSessions {
