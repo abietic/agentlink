@@ -82,6 +82,32 @@ type MentionEvent struct {
 	// ReplyMessage is the message the mention quotes, text included, sent since 2026-11-26
 	// to apps with only an incoming webhook too; nil when it quotes nothing.
 	ReplyMessage *QuotedMessage `json:"reply_message"`
+	// PreviousMessages are the sender's own messages in the room just before this one, 0 to 3,
+	// sent since 2026-11-24. Their order and whether they can include the mention itself are
+	// not documented, so readers sort them and check each one.
+	PreviousMessages []PriorMessage `json:"previous_messages"`
+}
+
+// PriorMessage is the part of a previous_messages item this project uses.
+type PriorMessage struct {
+	MessageID string `json:"message_id"`
+	SenderID  string `json:"sender_id"`
+	RoomID    string `json:"room_id"`
+	Text      string `json:"text"`
+	// CreateTime is a Unix time; Tanka does not say in which unit (see UnixTime).
+	CreateTime int64 `json:"create_time"`
+}
+
+// UnixTime reads a Unix time in seconds or milliseconds, whichever it is: no time in
+// seconds before the year 33658 reaches 1e12. Zero or less is the zero time.
+func UnixTime(v int64) time.Time {
+	switch {
+	case v <= 0:
+		return time.Time{}
+	case v >= 1e12:
+		return time.UnixMilli(v)
+	}
+	return time.Unix(v, 0)
 }
 
 // QuotedMessage is the part of event.reply_message this project uses.
@@ -93,6 +119,7 @@ type QuotedMessage struct {
 
 // MessageSnapshot is the part of Tanka's public message structure this project uses.
 type MessageSnapshot struct {
+	MessageID string `json:"message_id"`
 	// ReplyMessageID is the id of the message this one quotes; Tanka leaves it out otherwise.
 	ReplyMessageID string `json:"reply_message_id"`
 }

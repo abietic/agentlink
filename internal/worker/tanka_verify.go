@@ -7,7 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
-
+	"slices"
+	"strings"
 	"time"
 
 	"agentlink/internal/proto"
@@ -72,6 +73,7 @@ func (w *Worker) verifyTanka(t *proto.Task) error {
 	if q := ev.ReplyMessage; q != nil {
 		t.QuotedText, t.QuotedFrom = q.Text, q.SenderName
 	}
+	t.Earlier = earlierFromRaw(*ev)
 	if reply := ev.ReplyMessageID(); reply != "" {
 		t.ReplyMessageID = reply
 	} else {
@@ -92,6 +94,51 @@ func (w *Worker) verifyTanka(t *proto.Task) error {
 	}
 	w.markTankaEvent(env.EventID)
 	return nil
+}
+
+// maxEarlier is how many of the sender's earlier messages are kept; Tanka sends up to 3.
+const maxEarlier = 3
+
+// earlierFromRaw is the sender's earlier messages in the signed event, oldest first. It drops
+// the mention itself, messages of another sender or room (bots' among them: previous_messages
+// should only hold the sender's own), repeats and messages with no text, and keeps the newest
+// maxEarlier. A bot's mention gets none: its blocks are never added.
+func earlierFromRaw(ev tanka.MentionEvent) []proto.EarlierMessage {
+	if ev.SenderType == "bot" {
+		return nil
+	}
+	self := ev.MessageID
+	if ev.Message != nil && ev.Message.MessageID != "" {
+		self = ev.Message.MessageID
+	}
+	type item struct {
+		proto.EarlierMessage
+		order int
+	}
+	var items []item
+	seen := map[string]bool{}
+	for i, m := range ev.PreviousMessages {
+		text := strings.TrimSpace(m.Text)
+		switch {
+		case text == "",
+			m.MessageID != "" && (m.MessageID == self || m.MessageID == ev.MessageID || seen[m.MessageID]),
+			m.SenderID != "" && m.SenderID != ev.UserID,
+			m.RoomID != "" && m.RoomID != ev.RoomID:
+			continue
+		}
+		seen[m.MessageID] = true
+		items = append(items, item{proto.EarlierMessage{Text: text, At: tanka.UnixTime(m.CreateTime)}, i})
+	}
+	// Oldest first; without times, the event's own order.
+	slices.SortStableFunc(items, func(a, b item) int { return a.At.Compare(b.At) })
+	if len(items) > maxEarlier {
+		items = items[len(items)-maxEarlier:]
+	}
+	var out []proto.EarlierMessage
+	for _, it := range items {
+		out = append(out, it.EarlierMessage)
+	}
+	return out
 }
 
 // attachmentsFromRaw copies the attachments of the signed event; the server's list is unused.

@@ -37,6 +37,7 @@ const (
 // contextBlocks are the blocks the worker may put before a prompt, by the start of their
 // header and their footer line, in the order they go: userPrompt cuts them off again.
 var contextBlocks = [][2]string{
+	{earlierHeader, earlierFooter},
 	{quotedHeader, quotedFooter},
 	{recentHeader, recentFooter},
 	{othersHeader[:len("[AgentLink] Other sessions in this room")], othersFooter},

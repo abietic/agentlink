@@ -14,9 +14,10 @@ import (
 //  1. it quotes a post whose text names a session (a reply's footer, a link note): there;
 //  2. the server matched the quoted post to the session that made it: there;
 //  3. it quotes a message that names an alert the room has an analysis of: that analysis's session;
-//  4. it quotes nothing, within lastPostWindow of the worker's last post to the room, which
+//  4. it quotes nothing and one of the asker's earlier messages names a session (earlier.go): there;
+//  5. it quotes nothing, within lastPostWindow of the worker's last post to the room, which
 //     another session than the current one made: that session, which may still hand it on;
-//  5. else the room's current session, offered the room's other sessions to hand it on to.
+//  6. else the room's current session, offered the room's other sessions to hand it on to.
 // The footer of an inferred route says how it was picked, so the room can correct it.
 
 // lastPostWindow is how long after the worker's last post to a room an unquoted prompt is
@@ -66,7 +67,12 @@ func (w *Worker) inferRoute(t *proto.Task) {
 	if t.ReplyMessageID != "" {
 		return // quotes a message the worker cannot place: not a follow-up on the last post
 	}
-	lp, at := rs.LastPost, cmp.Or(t.CreatedAt, w.now())
+	at := cmp.Or(t.CreatedAt, w.now())
+	if s, ok := w.earlierSessionLocked(rs, *t, at); ok {
+		t.RouteSessionID, t.RouteNote = s.ID, routeEarlierID
+		return
+	}
+	lp := rs.LastPost
 	if lp == nil || lp.Session == "" || lp.Session == rs.SessionID || lp.At.After(at) || at.Sub(lp.At) > lastPostWindow {
 		return
 	}

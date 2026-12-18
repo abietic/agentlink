@@ -870,7 +870,7 @@ func (w *Worker) run(ctx context.Context, t proto.Task, run Run, current bool) (
 	if t.Trigger == "" {
 		run.UserID = t.UserID
 		if w.mayHandOff(t) && run.Context == "" {
-			run.Context = w.quotedBlock(t) + w.recentBlock(t.RoomID)
+			run.Context = w.earlierBlock(t) + w.quotedBlock(t) + w.recentBlock(t.RoomID)
 		}
 	}
 	text := cmp.Or(run.Prompt, "(image)")
