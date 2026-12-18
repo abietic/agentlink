@@ -30,6 +30,7 @@ const (
 	whyBurst     = "refused at the burst bounds"
 	whySilent    = "the run found nothing new ([[silent]])"
 	whySkip      = "skipped by the poll: %s"
+	whyDedupe    = "ran within dedupe_sec"
 	whySignature = "signature" // a mention whose Tanka event did not check out
 )
 

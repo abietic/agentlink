@@ -129,6 +129,17 @@ type Worker struct {
 	tgWait map[string]map[string]string // items scan holds back while the trigger is at its bounds: key → text
 	supp   suppressedLog                // trigger items not triaged since the last digest
 
+	// Link notes (see link.go): what scan learned about items, each thread's last analysis
+	// (kept in the store), threads being analysed, analyses format let through, unrun items
+	// waiting for the end of the poll, notes waiting to be posted, and how they are posted.
+	linkMeta  map[string]linkMeta
+	links     map[string]*linkRec
+	linkRun   map[string]*linkRun
+	linkDone  map[string]string
+	linkUnrun map[string][]unrunItem
+	linkQ     chan linkNote
+	notes     noteSender
+
 	runLogMu sync.Mutex
 }
 
@@ -163,7 +174,15 @@ func New(cfg Config) (*Worker, error) {
 
 		tankaSeen:     map[string]time.Time{},
 		triggerLedger: map[string]time.Time{},
+
+		linkMeta:  map[string]linkMeta{},
+		links:     map[string]*linkRec{},
+		linkRun:   map[string]*linkRun{},
+		linkDone:  map[string]string{},
+		linkUnrun: map[string][]unrunItem{},
+		linkQ:     make(chan linkNote, 32),
 	}
+	w.notes = w.sendNoteText
 	for name, h := range cfg.Harnesses {
 		w.runners[name] = h.runner(cfg.timeout(), cfg.stall())
 	}
@@ -180,6 +199,9 @@ func New(cfg Config) (*Worker, error) {
 		return nil, err
 	}
 	if _, err := st.get("suppressed", &w.supp); err != nil {
+		return nil, err
+	}
+	if _, err := st.get("links", &w.links); err != nil {
 		return nil, err
 	}
 	if _, err := st.get(secretKeyTanka, &w.tankaSecret); err != nil {
@@ -266,6 +288,10 @@ func (w *Worker) Run(ctx context.Context) error {
 		w.wg.Add(1)
 		go w.digestLoop(ctx)
 	}
+	if w.cfg.linked() {
+		w.wg.Add(1)
+		go w.linkLoop(ctx)
+	}
 	backoff := time.Second
 	var err error
 	for ctx.Err() == nil {
@@ -348,10 +374,20 @@ func (w *Worker) dispatch(ctx context.Context, t proto.Task) {
 		go w.post(t, text)
 		return
 	}
+	if t.Trigger == linkTrigger {
+		// A link note, back from the server: post it as it is, with no run, and only to a room
+		// a linked trigger posts to. The session it points to goes with the post, so a reply
+		// quoting the note is routed to that analysis.
+		go w.post(t, w.acceptNote(t))
+		return
+	}
 	if t.Trigger != "" {
 		err := w.claimOrAdmit(t)
 		if err == errAnswered {
 			return
+		}
+		if errors.Is(err, errAlreadyRan) {
+			w.notTriaged(t.Trigger, t.Key, linkDedupe, whyDedupe, "", t.Text)
 		}
 		if err != nil {
 			log.Printf("task %s: trigger %s not run: %v", t.ID, t.Trigger, err)
@@ -380,6 +416,9 @@ func (w *Worker) dispatch(ctx context.Context, t proto.Task) {
 }
 
 var errAnswered = errors.New("answered from the recovery ledger")
+
+// errAlreadyRan is admit refusing a key that ran within its trigger's dedupe_sec.
+var errAlreadyRan = errors.New("already ran")
 
 // claimOrAdmit admits a triggered task, through the recovery ledger if its trigger has a
 // Recovery. errAnswered means the task carried a notice or a final reply the ledger was
@@ -489,6 +528,7 @@ func (w *Worker) drain(ctx context.Context, key string, q *queue) {
 			reply = w.unrun(t)
 		}
 		if t.Trigger != "" {
+			reply = w.linkFinished(t.Trigger, t.ID, t.Key, reply)
 			reply = w.triggerFinished(t.Trigger, reply, true)
 		}
 		w.send(t, reply)
@@ -966,7 +1006,7 @@ func (w *Worker) attempt(ctx context.Context, t proto.Task, run Run, current boo
 func (w *Worker) format(ctx context.Context, t proto.Task, run Run, res RunResult, err error, skipped []string) string {
 	if t.Trigger != "" && strings.TrimSpace(res.Text) == silentMarker {
 		if err == nil && !res.IsError && !res.Stopped && !res.Stalled && res.Denials == 0 {
-			w.suppress(t.Trigger, t.Key, whySilent, t.Text)
+			w.notTriaged(t.Trigger, t.Key, linkSilent, whySilent, "", t.Text)
 			return ""
 		}
 		// Something still has to be said (a denial, an error), but the marker is not for
@@ -991,6 +1031,9 @@ func (w *Worker) format(ctx context.Context, t proto.Task, run Run, res RunResul
 		fmt.Fprintf(&b, "**%s ended with an error:**\n\n%s", run.Harness, tanka.Truncate(res.Text, w.cfg.MaxOutputChars))
 	default:
 		b.WriteString(tanka.Truncate(res.Text, w.cfg.MaxOutputChars))
+		if t.Trigger != "" && res.Denials == 0 {
+			w.linkAnalysed(t.Trigger, t.ID, cmp.Or(res.SessionID, run.SessionID))
+		}
 	}
 	if res.Denials > 0 {
 		fmt.Fprintf(&b, "\n\n⚠️ %d tool call(s) were denied by this device's permission settings.", res.Denials)
