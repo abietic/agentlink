@@ -328,6 +328,154 @@ func TestLinkUnrun(t *testing.T) {
 	}
 }
 
+// TestLinkUnrunSameIssueNewThread checks an issue whose thread tag changes between polls is
+// still recognised by ref: counted on an in-flight analysis and quoted against a finished one,
+// with no unrun note in either case.
+func TestLinkUnrunSameIssueNewThread(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"id":"x"}`) }))
+	defer hs.Close()
+	f := newFixture(t)
+	items := filepath.Join(t.TempDir(), "items.jsonl")
+	write := func(its ...item) {
+		var b []byte
+		for _, it := range its {
+			l, _ := json.Marshal(it)
+			b = append(append(b, l...), '\n')
+		}
+		os.WriteFile(items, b, 0o600)
+	}
+	f.cfg.ServerURL = hs.URL
+	f.cfg.Triggers = []Trigger{{Name: "sentry", RoomID: "R1", Command: []string{"cat", items}, DedupeSec: 43200, MaxPending: 1, MaxPerMin: -1,
+		Link: &Link{Branches: []string{"dedupe", "unrun"}}}}
+	if err := f.cfg.checkTriggers(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.setIdentity(Identity{DeviceID: "d", DeviceKey: seal.NewPrivateKey().Bytes(), ServerKey: seal.NewPrivateKey().PublicKey().Bytes()})
+	now := time.Date(2026, 12, 18, 19, 0, 0, 0, time.Local)
+	w.now = func() time.Time { return now }
+	ctx := context.Background()
+	const ref = "THETA-SMART-BACKEND-232"
+
+	// Item A is admitted and running, taking the one slot.
+	fire(w, "sentry:gaaa:1", ref, "gaaa", now.Add(-time.Minute))
+	if err := w.admit(proto.Task{ID: "a1", Trigger: "sentry", Key: "sentry:gaaa:1", Text: secretish}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Item B (same ref, new thread) is held at the burst bounds and leaves the list: counted
+	// on A's in-flight run, no unrun note.
+	write(item{Key: "sentry:gbbb:1", At: now, Text: secretish, Ref: ref, Thread: "gbbb", QuietSec: 1800})
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	write()
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	if n := notes(w); len(n) != 0 {
+		t.Fatalf("unrun note while same ref is being analysed: %+v", n)
+	}
+
+	// A finishes and its reply carries the firing that arrived under the new thread.
+	now = now.Add(4 * time.Minute) // 19:04
+	w.linkAnalysed("sentry", "a1", linkSession)
+	reply := w.linkFinished("sentry", "a1", "sentry:gaaa:1", "【需处理】…\n\nsession `1f85c3d6`")
+	if !strings.HasSuffix(reply, " · 分析期间又触发 1 次") {
+		t.Fatalf("analysis reply: %q", reply)
+	}
+
+	// Item C (same ref, third thread) becomes unrun after A's analysis was recorded and past
+	// the quiet period: answered with a quote note pointing at A's session, no unrun note.
+	now = now.Add(35 * time.Minute)
+	write(item{Key: "sentry:gccc:1", At: now, Text: secretish, Ref: ref, Thread: "gccc", QuietSec: 1800})
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	write()
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	n := notes(w)
+	if len(n) != 1 {
+		t.Fatalf("notes after C left: %+v", n)
+	}
+	checkNote(t, n[0], "↩️ 同 THETA-SMART-BACKEND-232：见 19:04 的分析（会话 `1f85c3d6`），之后又触发 1 次")
+	if n[0].Session != linkSession {
+		t.Fatalf("note session %q, want %q", n[0].Session, linkSession)
+	}
+}
+
+// TestLinkUnrunOncePerRef checks an unanalysed ref that becomes unrun in two consecutive polls
+// is reported only once within the dedupe window.
+func TestLinkUnrunOncePerRef(t *testing.T) {
+	hs := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { fmt.Fprint(w, `{"id":"x"}`) }))
+	defer hs.Close()
+	f := newFixture(t)
+	items := filepath.Join(t.TempDir(), "items.jsonl")
+	write := func(its ...item) {
+		var b []byte
+		for _, it := range its {
+			l, _ := json.Marshal(it)
+			b = append(append(b, l...), '\n')
+		}
+		os.WriteFile(items, b, 0o600)
+	}
+	f.cfg.ServerURL = hs.URL
+	f.cfg.Triggers = []Trigger{{Name: "sentry", RoomID: "R1", Command: []string{"cat", items}, DedupeSec: 43200, MaxPending: 1, MaxPerMin: -1,
+		Link: &Link{Branches: []string{"dedupe", "unrun"}}}}
+	if err := f.cfg.checkTriggers(); err != nil {
+		t.Fatal(err)
+	}
+	w, err := New(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.setIdentity(Identity{DeviceID: "d", DeviceKey: seal.NewPrivateKey().Bytes(), ServerKey: seal.NewPrivateKey().PublicKey().Bytes()})
+	now := time.Date(2026, 12, 18, 19, 0, 0, 0, time.Local)
+	w.now = func() time.Time { return now }
+	ctx := context.Background()
+
+	// Hold the one slot with an unrelated issue so ref R cannot run.
+	fire(w, "sentry:other:1", "OTHER-1", "gOther", now.Add(-time.Minute))
+	if err := w.admit(proto.Task{ID: "other", Trigger: "sentry", Key: "sentry:other:1", Text: secretish}); err != nil {
+		t.Fatal(err)
+	}
+
+	const ref = "THETA-SMART-BACKEND-232"
+	// First unrun: held, then leaves the list -> one unrun note.
+	write(item{Key: "sentry:gaaa:1", At: now, Text: secretish, Ref: ref, Thread: "gaaa", QuietSec: 1800})
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	write()
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	n := notes(w)
+	if len(n) != 1 {
+		t.Fatalf("after first unrun: %+v", n)
+	}
+	checkNote(t, n[0], "⚠️ THETA-SMART-BACKEND-232 未分析：告警过多，留给每日分诊")
+
+	// It reappears in the next poll and leaves again: no second unrun note.
+	now = now.Add(2 * time.Minute)
+	write(item{Key: "sentry:gbbb:1", At: now, Text: secretish, Ref: ref, Thread: "gbbb", QuietSec: 1800})
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	write()
+	if err := w.scan(ctx, w.cfg.Triggers[0]); err != nil {
+		t.Fatal(err)
+	}
+	if n := notes(w); len(n) != 0 {
+		t.Fatalf("second unrun note for the same ref: %+v", n)
+	}
+}
+
 // TestLinkOff checks a trigger without link behaves as before: no notes, no footers, nothing
 // learned; and that resolved stays silent unless it is listed.
 func TestLinkOff(t *testing.T) {

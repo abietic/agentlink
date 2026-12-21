@@ -142,14 +142,16 @@ type Worker struct {
 
 	// Link notes (see link.go): what scan learned about items, each thread's last analysis
 	// (kept in the store), threads being analysed, analyses format let through, unrun items
-	// waiting for the end of the poll, notes waiting to be posted, and how they are posted.
-	linkMeta  map[string]linkMeta
-	links     map[string]*linkRec
-	linkRun   map[string]*linkRun
-	linkDone  map[string]string
-	linkUnrun map[string][]unrunItem
-	linkQ     chan linkNote
-	notes     noteSender
+	// waiting for the end of the poll, refs already reported as unrun, notes waiting to be
+	// posted, and how they are posted.
+	linkMeta       map[string]linkMeta
+	links          map[string]*linkRec
+	linkRun        map[string]*linkRun
+	linkDone       map[string]string
+	linkUnrun      map[string][]unrunItem
+	linkUnrunNoted map[string]time.Time
+	linkQ          chan linkNote
+	notes          noteSender
 
 	// Briefs (see brief.go): those waiting for their time, what each trigger sent in the last
 	// minute, and the firings a live brief went out for.
@@ -192,12 +194,13 @@ func New(cfg Config) (*Worker, error) {
 		tankaSeen:     map[string]time.Time{},
 		triggerLedger: map[string]time.Time{},
 
-		linkMeta:  map[string]linkMeta{},
-		links:     map[string]*linkRec{},
-		linkRun:   map[string]*linkRun{},
-		linkDone:  map[string]string{},
-		linkUnrun: map[string][]unrunItem{},
-		linkQ:     make(chan linkNote, 32),
+		linkMeta:       map[string]linkMeta{},
+		links:          map[string]*linkRec{},
+		linkRun:        map[string]*linkRun{},
+		linkDone:       map[string]string{},
+		linkUnrun:      map[string][]unrunItem{},
+		linkUnrunNoted: map[string]time.Time{},
+		linkQ:          make(chan linkNote, 32),
 
 		briefQ:    make(chan briefJob, 32),
 		briefRuns: map[string][]time.Time{},
