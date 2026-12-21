@@ -97,6 +97,7 @@ type linkRec struct {
 // linkRun is an admitted task of a linked thread, while it has not finished.
 type linkRun struct {
 	task  string
+	ref   string
 	fires int // firings that came in meanwhile
 	since time.Time
 }
@@ -179,6 +180,11 @@ func (w *Worker) linkPruneLocked() {
 			delete(w.links, k)
 		}
 	}
+	for k, t := range w.linkUnrunNoted {
+		if now.Sub(t) > linkMetaKeep {
+			delete(w.linkUnrunNoted, k)
+		}
+	}
 }
 
 // notTriagedLocked records an item that was not triaged: for the digest, and for a note when
@@ -235,7 +241,34 @@ func (w *Worker) linkLocked(trigger, key, branch, unrun string) {
 	case linkUnrun:
 		// An item held back before its dedupe was checked may be a thread analysed within
 		// dedupe_sec: it would not have run anyway, so it is answered like a dedupe.
-		if r := w.links[tk]; r != nil && r.Room == tr.RoomID && w.now().Sub(r.PostedAt) < time.Duration(tr.DedupeSec)*time.Second {
+		now := w.now()
+		dedupeWin := time.Duration(tr.DedupeSec) * time.Second
+		if r := w.links[tk]; r != nil && r.Room == tr.RoomID && now.Sub(r.PostedAt) < dedupeWin {
+			branch = linkDedupe
+			break
+		}
+		// The same issue can reappear under a new thread when the source changes its title
+		// shortly after creation, so fall back to matching by ref: count it on an in-flight
+		// analysis, or quote a recent one on another thread.
+		prefix := trigger + "/"
+		for k, r := range w.linkRun {
+			if strings.HasPrefix(k, prefix) && r.ref == meta.Ref {
+				r.fires++
+				log.Printf("trigger %s: %s fired again while %s is being analysed", trigger, key, meta.Ref)
+				return
+			}
+		}
+		var bestKey string
+		var bestAt time.Time
+		for k, r := range w.links {
+			if strings.HasPrefix(k, prefix) && r.Ref == meta.Ref && r.Room == tr.RoomID && now.Sub(r.PostedAt) < dedupeWin {
+				if bestKey == "" || r.PostedAt.After(bestAt) {
+					bestKey, bestAt = k, r.PostedAt
+				}
+			}
+		}
+		if bestKey != "" {
+			tk = bestKey
 			branch = linkDedupe
 			break
 		}
@@ -244,7 +277,15 @@ func (w *Worker) linkLocked(trigger, key, branch, unrun string) {
 			return
 		}
 		if tr.Link.on(linkUnrun) {
+			// Report an unanalysed ref at most once per dedupe window so a reappearing
+			// item does not repeat the same unrun note across polls.
+			rk := prefix + meta.Ref
+			if noted, ok := w.linkUnrunNoted[rk]; ok && now.Sub(noted) < dedupeWin {
+				log.Printf("trigger %s: %s already reported as not analysed", trigger, meta.Ref)
+				return
+			}
 			w.linkUnrun[trigger] = append(w.linkUnrun[trigger], unrunItem{ref: meta.Ref, why: unrun})
+			w.linkUnrunNoted[rk] = now
 		}
 		return
 	}
@@ -332,7 +373,7 @@ func (w *Worker) linkAdmittedLocked(tr *Trigger, taskID, key string) {
 		return
 	}
 	if meta, ok := w.linkMeta[tr.Name+"/"+key]; ok {
-		w.linkRun[tr.Name+"/"+meta.Thread] = &linkRun{task: taskID, since: w.now()}
+		w.linkRun[tr.Name+"/"+meta.Thread] = &linkRun{task: taskID, ref: meta.Ref, since: w.now()}
 	}
 }
 
@@ -415,7 +456,11 @@ func (w *Worker) linkLoop(ctx context.Context) {
 func (w *Worker) sendNoteText(ctx context.Context, n linkNote) error {
 	err := w.submit(ctx, n.Room, linkTrigger, linkKey(n.Session, w.now()), n.Text)
 	if err == nil {
-		log.Printf("trigger %s: note sent for session %s", n.Trigger, short(n.Session))
+		if n.Session == "" {
+			log.Printf("trigger %s: note sent (not analysed)", n.Trigger)
+		} else {
+			log.Printf("trigger %s: note sent for session %s", n.Trigger, short(n.Session))
+		}
 	}
 	return err
 }
